@@ -43,6 +43,8 @@ class GFNEnvCore(DiscreteEnv):
         # We use -2 to distinguish it from the padding value -1
         sf = torch.full((MAX_EXPR_LENGTH,), self.token_to_id_map[SEP_TOKEN], dtype=torch.long, device=device)
         preprocessor = IntegerPreprocessor(output_dim=MAX_EXPR_LENGTH)
+        self._device = device
+        self.preprocessor = preprocessor
         
         super().__init__(
             n_actions=n_actions,
@@ -51,9 +53,102 @@ class GFNEnvCore(DiscreteEnv):
             state_shape=(MAX_EXPR_LENGTH,),
             dummy_action=torch.tensor([-1], dtype=torch.long, device=device),
             exit_action=torch.tensor([self.token_to_id_map[SEP_TOKEN]], dtype=torch.long, device=device),
-            device_str=str(device),
-            preprocessor=preprocessor
         )
+
+    def make_states_class(self) -> type[DiscreteStates]:
+        env = self
+
+        class GFNEnvState(DiscreteStates):
+            state_shape = (MAX_EXPR_LENGTH,)
+            s0 = env.s0
+            sf = env.sf
+            n_actions = env.n_actions
+            make_random_states = env.make_random_states
+
+            @property
+            def is_sink_state(self) -> torch.Tensor:
+                valid_mask = self.tensor >= 0
+                lengths = valid_mask.sum(dim=-1)
+                last_indices = torch.clamp(lengths - 1, min=0)
+                last_tokens = self.tensor.gather(-1, last_indices.unsqueeze(-1)).squeeze(-1)
+                return (lengths > 0) & (last_tokens == env.token_to_id_map[SEP_TOKEN])
+
+            @classmethod
+            def make_sink_states(
+                cls,
+                batch_shape: tuple[int, ...],
+                conditions: torch.Tensor | None = None,
+                device: torch.device | None = None,
+                debug: bool = False,
+            ) -> DiscreteStates:
+                device = env._device if device is None else device
+                sink = torch.full((MAX_EXPR_LENGTH,), -1, dtype=torch.long, device=device)
+                sink[0] = env.token_to_id_map[SEP_TOKEN]
+                return cls(
+                    sink.repeat(*batch_shape, 1),
+                    conditions=conditions,
+                    debug=debug,
+                )
+
+            def _compute_forward_masks(self) -> torch.Tensor:
+                batch_masks = []
+                for state_tensor in self.tensor:
+                    builder = ExpressionBuilder()
+                    token_ids = [tid.item() for tid in state_tensor if tid >= 0]
+                    if len(token_ids) > 0 and token_ids[-1] == env.token_to_id_map[SEP_TOKEN]:
+                        batch_masks.append([False] * self.n_actions)
+                        continue
+
+                    for token_id in token_ids[1:]:
+                        builder.add_token(env.id_to_token_map[token_id])
+
+                    valid_actions = [False] * self.n_actions
+                    beg_offset = len(env.beg_token)
+                    n_ops = len(env.operators)
+                    n_features = len(env.features)
+                    n_dts = len(env.delta_times)
+
+                    for i, op_token in enumerate(env.operators):
+                        valid_actions[beg_offset + i] = builder.validate(op_token)
+                    for i, feature_token in enumerate(env.features):
+                        valid_actions[beg_offset + n_ops + i] = builder.validate(feature_token)
+                    for i, dt_token in enumerate(env.delta_times):
+                        valid_actions[beg_offset + n_ops + n_features + i] = builder.validate(dt_token)
+                    for i, const_token in enumerate(env.constants):
+                        valid_actions[beg_offset + n_ops + n_features + n_dts + i] = builder.validate(const_token)
+
+                    if len(token_ids) < MAX_EXPR_LENGTH:
+                        if builder.is_valid():
+                            valid_actions[-1] = True
+                    else:
+                        valid_actions[-1] = True
+
+                    expr_length = len(token_ids)
+                    length_based_dropout_prob = env.mask_dropout_prob * (expr_length / MAX_EXPR_LENGTH)
+                    true_indices = [i for i in range(len(valid_actions) - 1) if valid_actions[i]]
+                    if valid_actions[-1] and np.random.rand() < length_based_dropout_prob:
+                        for idx in true_indices:
+                            valid_actions[idx] = False
+
+                    batch_masks.append(valid_actions)
+
+                return torch.tensor(batch_masks, dtype=torch.bool, device=env._device)
+
+            def _compute_backward_masks(self) -> torch.Tensor:
+                batch_masks = []
+                for state_tensor in self.tensor:
+                    valid_tokens = [tid.item() for tid in state_tensor if tid >= 0]
+                    valid_actions = [False] * (self.n_actions - 1)
+                    if len(valid_tokens) > 0:
+                        candidate = valid_tokens[-1]
+                        if candidate == env.token_to_id_map[SEP_TOKEN] and len(valid_tokens) > 1:
+                            candidate = valid_tokens[-2]
+                        if candidate < len(valid_actions):
+                            valid_actions[candidate] = True
+                    batch_masks.append(valid_actions)
+                return torch.tensor(batch_masks, dtype=torch.bool, device=env._device)
+
+        return GFNEnvState
 
     @property
     def token_to_id_map(self):
@@ -67,21 +162,86 @@ class GFNEnvCore(DiscreteEnv):
     def tensor_to_tokens(self, tensor: torch.Tensor) -> List[Optional[Token]]:
         return [self.id_to_token_map.get(i.item()) for i in tensor]
         
-    def step(self, states: DiscreteStates, actions: Actions) -> torch.Tensor:
-        next_states_tensor = states.tensor.clone()
+    def step(self, states: DiscreteStates, actions: Actions) -> DiscreteStates:
+        next_states = states.clone()
         for i, (state_tensor, action_id_tensor) in enumerate(zip(states.tensor, actions.tensor.squeeze(-1))):
             action_id = action_id_tensor.item()
-            if self.id_to_token_map[action_id] == SEP_TOKEN: # Exit action - transition to sink state
-                next_states_tensor[i] = self.sf
-            else: # Not an exit action
-                non_padded_len = (state_tensor != -1).sum()
-                if non_padded_len < MAX_EXPR_LENGTH:
-                    next_states_tensor[i, non_padded_len] = action_id
-        return next_states_tensor
+            if self.id_to_token_map[action_id] == SEP_TOKEN:
+                continue
+            non_padded_len = int((state_tensor != -1).sum().item())
+            if non_padded_len < MAX_EXPR_LENGTH:
+                next_states.tensor[i, non_padded_len] = action_id
+        next_states._invalidate_masks_cache()
+        return next_states
 
-    def backward_step(self, states: DiscreteStates, actions: Actions) -> torch.Tensor:
-        # Implement backward step if needed
-        raise NotImplementedError
+    def backward_step(self, states: DiscreteStates, actions: Actions) -> DiscreteStates:
+        previous_states = states.clone()
+        for i, (state_tensor, action_id_tensor) in enumerate(zip(states.tensor, actions.tensor.squeeze(-1))):
+            action_id = action_id_tensor.item()
+            valid_ids = [tid.item() for tid in state_tensor if tid >= 0]
+            if not valid_ids:
+                continue
+            last_id = valid_ids[-1]
+            if last_id == self.token_to_id_map[SEP_TOKEN] and len(valid_ids) > 1:
+                last_id = valid_ids[-2]
+            if last_id != action_id:
+                continue
+            remove_index = len(valid_ids) - 1
+            if valid_ids[-1] == self.token_to_id_map[SEP_TOKEN] and len(valid_ids) > 1:
+                remove_index = len(valid_ids) - 2
+            previous_states.tensor[i, remove_index] = -1
+        previous_states._invalidate_masks_cache()
+        return previous_states
+
+    def _step(self, states: DiscreteStates, actions: Actions) -> DiscreteStates:
+        if self.debug:
+            assert states.batch_shape == actions.batch_shape
+            assert len(states.batch_shape) == 1, "Batch shape must be 1 for the step method."
+
+        valid_states_idx: torch.Tensor = ~states.is_sink_state
+        if self.debug:
+            assert valid_states_idx.shape == states.batch_shape
+            assert valid_states_idx.dtype == torch.bool
+            valid_actions = actions[valid_states_idx]
+            valid_states = states[valid_states_idx]
+            if not self.is_action_valid(valid_states, valid_actions):
+                raise Exception("Some actions are not valid in the given states.")
+
+        new_states = states.clone()
+        new_valid_states_idx = valid_states_idx & ~actions.is_exit
+        not_done_states = states[new_valid_states_idx].clone()
+        not_done_actions = actions[new_valid_states_idx]
+        if len(not_done_states) > 0:
+            not_done_states = self.step(not_done_states, not_done_actions)
+            new_states[new_valid_states_idx] = not_done_states
+
+        exit_idx = valid_states_idx & actions.is_exit
+        if exit_idx.any():
+            exit_states = states[exit_idx].clone()
+            for row_idx, state_tensor in enumerate(exit_states.tensor):
+                non_padded_len = int((state_tensor != -1).sum().item())
+                insert_pos = min(non_padded_len, MAX_EXPR_LENGTH - 1)
+                state_tensor[insert_pos] = self.token_to_id_map[SEP_TOKEN]
+                if insert_pos + 1 < MAX_EXPR_LENGTH:
+                    state_tensor[insert_pos + 1 :] = -1
+            exit_states._invalidate_masks_cache()
+            new_states[exit_idx] = exit_states
+
+        if states._conditions is not None:
+            new_states._conditions = states._conditions
+        return new_states
+
+    def _backward_step(self, states: DiscreteStates, actions: Actions) -> DiscreteStates:
+        new_states = states.clone()
+        valid_states_idx: torch.Tensor = ~new_states.is_initial_state
+        valid_actions = actions[valid_states_idx]
+        valid_states = new_states[valid_states_idx]
+        if len(valid_states) > 0:
+            prev_states = self.backward_step(valid_states, valid_actions)
+            new_states[valid_states_idx] = prev_states
+        if states._conditions is not None:
+            new_states._conditions = states._conditions
+        return new_states
 
     def update_masks(self, states: DiscreteStates):
         batch_masks = []
@@ -135,7 +295,7 @@ class GFNEnvCore(DiscreteEnv):
             
             batch_masks.append(valid_actions)
         
-        states.forward_masks = torch.tensor(batch_masks, dtype=torch.bool, device=self.device)
+        states.forward_masks = torch.tensor(batch_masks, dtype=torch.bool, device=self._device)
 
     def reward(self, final_states: DiscreteStates) -> torch.Tensor:
         rewards = []
@@ -165,5 +325,5 @@ class GFNEnvCore(DiscreteEnv):
                     reward = 0.0
             rewards.append(np.maximum(reward, np.exp(-10)))
         
-        return torch.tensor(rewards, dtype=torch.float, device=self.device)
+        return torch.tensor(rewards, dtype=torch.float, device=self._device)
 

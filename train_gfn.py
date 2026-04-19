@@ -25,7 +25,22 @@ from src.alpha_gfn.gflownet import EntropyTBGFlowNet
 from gfn.samplers import Sampler
 from gfn.gflownet.trajectory_balance import TBGFlowNet
 from gfn.modules import DiscretePolicyEstimator
-from gfn.utils.modules import NeuralNet
+try:
+    from gfn.utils.modules import NeuralNet
+except ImportError:
+    from gfn.utils.modules import MLP as NeuralNet
+
+
+def resolve_qlib_path(instrument: str, qlib_path: str | None = None) -> str:
+    if qlib_path:
+        return qlib_path
+    env_path = os.environ.get('QLIB_PATH')
+    if env_path:
+        return env_path
+    base_dir = os.path.join(os.path.dirname(__file__), 'data', 'qlib_data')
+    if instrument == 'sp500':
+        return os.path.join(base_dir, 'us_data_qlib')
+    return os.path.join(base_dir, 'cn_data_rolling')
 
 
 
@@ -145,10 +160,7 @@ def train(args):
     np.random.seed(args.seed)
 
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-    if args.instrument == 'sp500':
-        QLIB_PATH = '/your_path/data/qlib_data/us_data_qlib'
-    else:    
-        QLIB_PATH = '/your_path/data/qlib_data/cn_data_rolling'
+    QLIB_PATH = resolve_qlib_path(args.instrument, args.qlib_path)
     # Initialize StockData and target expression
     data = StockData(instrument=args.instrument, start_time='2010-01-01', end_time='2016-12-31', qlib_path=QLIB_PATH)
     data_test = StockData(instrument=args.instrument, start_time='2018-01-01', end_time='2020-12-31', qlib_path=QLIB_PATH)
@@ -174,8 +186,8 @@ def train(args):
                      ssl_weight=args.ssl_weight,
                      nov_weight=args.nov_weight)
     
-    pf_head = NeuralNet(input_dim=HIDDEN_DIM, output_dim=env.n_actions, n_hidden_layers=0)
-    pb_head = NeuralNet(input_dim=HIDDEN_DIM, output_dim=env.n_actions - 1, n_hidden_layers=0) # pb does not predict exit action
+    pf_head = NeuralNet(input_dim=HIDDEN_DIM, output_dim=env.n_actions, n_hidden_layers=1)
+    pb_head = NeuralNet(input_dim=HIDDEN_DIM, output_dim=env.n_actions - 1, n_hidden_layers=1) # pb does not predict exit action
     
     pf_module = nn.Sequential(backbone, pf_head)
     pb_module = nn.Sequential(backbone, pb_head)
@@ -237,7 +249,7 @@ def train(args):
         
         save_estimator_outputs = args.entropy_coef > 0
         trajectories = sampler.sample_trajectories(
-            env=env, n_trajectories=1, save_estimator_outputs=save_estimator_outputs
+            env=env, n=1, save_estimator_outputs=save_estimator_outputs
         )
         loss = loss_fn.loss(env=env, trajectories=trajectories)
 
@@ -277,13 +289,14 @@ if __name__ == '__main__':
     parser.add_argument('--update_freq', type=int, default=128)
     parser.add_argument('--n_episodes', type=int, default=1_000)
     parser.add_argument('--encoder_type', type=str, default='lstm', choices=['transformer', 'lstm', 'gnn'])
+    parser.add_argument('--qlib_path', type=str, default=None)
     parser.add_argument('--entropy_coef', type=float, default=0.01, help='Coefficient for entropy regularization')
     parser.add_argument('--entropy_temperature', type=float, default=1.0, help='Temperature for entropy calculation')
     parser.add_argument('--mask_dropout_prob', type=float, default=0.5, help='Probability of masking out valid actions based on expression length')
     parser.add_argument('--ssl_weight', type=float, default=0.5, help='Initial weight for SSL reward (will decay during training)')
     parser.add_argument('--nov_weight', type=float, default=0.5, help='Initial weight for novelty reward (will decay during training)')
     parser.add_argument('--weight_decay_type', type=str, default='linear', choices=['linear', 'exponential', 'polynomial'], help='Type of weight decay to apply')
-    parser.add_argument('--final_weight_ratio', type=float, default=0.0, help='Final weight as ratio of initial weight (e.g., 0.1 means decay to 10% of initial)')
+    parser.add_argument('--final_weight_ratio', type=float, default=0.0, help='Final weight as ratio of initial weight (e.g., 0.1 means decay to 10%% of initial)')
     args = parser.parse_args()
     print(args)
     train(args)

@@ -34,7 +34,6 @@ FEATURES = [
     FeatureType.HIGH,
     FeatureType.LOW,
     FeatureType.VOLUME,
-    FeatureType.VWAP
 ]
 
 DELTA_TIMES = [10, 20, 30, 40, 50]

@@ -15,6 +15,18 @@ from alphagen.utils.correlation import batch_pearsonr, batch_spearmanr, batch_re
 from gan.utils.builder import exprs2tensor
 
 
+def resolve_qlib_path(instrument: str, qlib_path: str | None = None) -> str:
+    if qlib_path:
+        return qlib_path
+    env_path = os.environ.get('QLIB_PATH')
+    if env_path:
+        return env_path
+    base_dir = os.path.join(os.path.dirname(__file__), 'data', 'qlib_data')
+    if instrument == 'sp500':
+        return os.path.join(base_dir, 'us_data_qlib')
+    return os.path.join(base_dir, 'cn_data_rolling')
+
+
 def remove_linearly_dependent_rows(x, y, to_pred, tol=1e-10):
     """
     Remove linearly dependent rows using efficient rank detection for speed.
@@ -289,10 +301,7 @@ def run(args):
         window = float('inf')
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.cuda)
-    if args.instruments == 'sp500':
-        QLIB_PATH = '/your_path/data/qlib_data/us_data_qlib'
-    else:
-        QLIB_PATH = '/your_path/data/qlib_data/cn_data_rolling'
+    QLIB_PATH = resolve_qlib_path(args.instruments, args.qlib_path)
     # 1. Define Target and Load Data
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -args.label_days) / close - 1
@@ -503,6 +512,7 @@ if __name__ == '__main__':
     parser.add_argument('--threshold_ricir', type=float, default=0.15)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--cuda', type=int, default=0)
+    parser.add_argument('--qlib_path', type=str, default=None)
     parser.add_argument('--n_factors', type=int, default=10,
                         help='Maximum number of factors to select at each step.')
     parser.add_argument('--chunk_size', type=int, default=400,

@@ -59,7 +59,13 @@ class StockData:
         self.max_future_days = max_future_days
         self._start_time = start_time
         self._end_time = end_time
-        self._features = features if features is not None else list(FeatureType)
+        self._features = features if features is not None else [
+            FeatureType.OPEN,
+            FeatureType.CLOSE,
+            FeatureType.HIGH,
+            FeatureType.LOW,
+            FeatureType.VOLUME,
+        ]
         self.device = device
         self.freq = freq
         self.data, self._dates, self._stock_ids = self._get_data()
@@ -88,10 +94,13 @@ class StockData:
         cal: np.ndarray = D.calendar(freq=self.freq)
         start_index = cal.searchsorted(pd.Timestamp(self._start_time))  # type: ignore
         end_index = cal.searchsorted(pd.Timestamp(self._end_time))  # type: ignore
-        real_start_time = cal[start_index - self.max_backtrack_days]
-        if cal[end_index] != pd.Timestamp(self._end_time):
+        start_index = max(0, start_index)
+        end_index = min(end_index, len(cal) - 1)
+        real_start_time = cal[max(0, start_index - self.max_backtrack_days)]
+        if cal[end_index] != pd.Timestamp(self._end_time) and end_index > 0:
             end_index -= 1
-        real_end_time = cal[end_index + self.max_future_days]
+        real_end_index = min(end_index + self.max_future_days, len(cal) - 1)
+        real_end_time = cal[real_end_index]
         result =  (QlibDataLoader(config=exprs,freq=self.freq)  # type: ignore
                 .load(self._instrument, real_start_time, real_end_time))
         return result
